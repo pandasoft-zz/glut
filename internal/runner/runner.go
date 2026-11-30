@@ -472,6 +472,15 @@ func runSingleTest(
 		return
 	}
 
+	if issues := parser.LintLocalIncludes(result.FilePath, work.WorkspaceDir, testFile.PipelineYAML); len(issues) > 0 {
+		messages := make([]string, 0, len(issues))
+		for _, issue := range issues {
+			messages = append(messages, issue.Message)
+		}
+		primaryErr = fmt.Errorf("validate includes in %s: %s", result.FilePath, strings.Join(messages, "; "))
+		return
+	}
+
 	phaseStart = time.Now()
 	server, primaryErr = mockserver.New(apiConfig(testFile))
 	phaseTimings["mockserver-new"] = time.Since(phaseStart)
