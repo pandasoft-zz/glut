@@ -686,3 +686,68 @@ func TestSortLintIssuesSameLevelDifferentCategory(t *testing.T) {
 		t.Fatalf("expected schema before semantic, got %s and %s", issues[0].Category, issues[1].Category)
 	}
 }
+
+func TestLintAndDoctorRejectUnknownLocalIncludeInput(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	template := `spec:
+  inputs:
+    required:
+      type: string
+    optional:
+      default: ""
+---
+included:
+  script: echo ok
+`
+	if err := os.WriteFile("template.yml", []byte(template), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("composite.yml", []byte("include: /template.yml\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	testPath := "probe.yml"
+	test := `include:
+  - local: composite.yml
+  - local: template.yml
+    inputs:
+      required: ok
+      bogus_input: extra
+  - local: template.yml
+    rules:
+      - when: never
+    inputs:
+      skipped_input: extra
+---
+.glut:
+  name: local include inputs
+  assert:
+    job:
+      included:
+        exit-status: 0
+`
+	if err := os.WriteFile(testPath, []byte(test), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	lint := buildLintReport([]string{testPath})
+	doctor := buildDoctorReport([]string{testPath})
+	if !lint.HasErrors || !doctor.HasErrors || len(lint.Files) != 1 || len(doctor.Files) != 1 {
+		t.Fatalf("lint = %#v, doctor = %#v", lint, doctor)
+	}
+	for _, issues := range [][]lintIssue{lint.Files[0].Issues, doctor.Files[0].Issues} {
+		if len(issues) != 2 {
+			t.Fatalf("got issues %#v, want two include errors", issues)
+		}
+		var unknown, missing bool
+		for _, issue := range issues {
+			unknown = unknown || (issue.Level == "error" && issue.Line == 3 &&
+				strings.Contains(issue.Message, `local include "template.yml": unknown input "bogus_input"`))
+			missing = missing || (issue.Level == "error" &&
+				strings.Contains(issue.Message, `composite.yml:1: local include "template.yml": missing required input "required"`))
+		}
+		if !unknown || !missing {
+			t.Fatalf("got issues %#v, want unknown and missing inputs", issues)
+		}
+	}
+}

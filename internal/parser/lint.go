@@ -5,18 +5,21 @@ import (
 	"os"
 	"sort"
 
+	"gopkg.in/yaml.v3"
+
 	glutschema "github.com/pandasoft-zz/glut/schema"
 )
 
 // Lint runs static analysis on a GLUT test file.
 func Lint(filePath string) []LintError {
-	_, glutMap, lints := readLintInput(filePath)
+	pipeline, glutMap, lints := readLintInput(filePath)
 	if len(lints) > 0 {
 		return lints
 	}
 
 	lints = append(lints, lintSchema(filePath, glutMap)...)
 	lints = append(lints, lintGlutKeys(filePath, glutMap)...)
+	lints = append(lints, lintLocalIncludes(filePath, ".", pipeline)...)
 	lints = append(lints, lintGlutName(filePath, glutMap)...)
 	lints = append(lints, lintAssertSection(filePath, glutMap)...)
 	lints = append(lints, lintSetup(filePath, glutMap)...)
@@ -48,7 +51,7 @@ func lintSchema(filePath string, glutMap map[string]interface{}) []LintError {
 	return lints
 }
 
-func readLintInput(filePath string) (map[string]interface{}, map[string]interface{}, []LintError) {
+func readLintInput(filePath string) (*yaml.Node, map[string]interface{}, []LintError) {
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return nil, nil, []LintError{{File: filePath, Level: LevelError, Message: fmt.Sprintf("cannot read file: %v", err)}}
@@ -62,8 +65,7 @@ func readLintInput(filePath string) (map[string]interface{}, map[string]interfac
 		return nil, nil, []LintError{{File: filePath, Level: LevelError, Message: fmt.Sprintf("invalid yaml: %v", err)}}
 	}
 
-	pipelineRoot, err := nodeToMap(documentRoot(pipelineDoc))
-	if err != nil {
+	if _, err := nodeToMap(documentRoot(pipelineDoc)); err != nil {
 		return nil, nil, []LintError{{File: filePath, Level: LevelError, Message: fmt.Sprintf("invalid pipeline yaml: %v", err)}}
 	}
 
@@ -77,7 +79,7 @@ func readLintInput(filePath string) (map[string]interface{}, map[string]interfac
 		return nil, nil, []LintError{{File: filePath, Level: LevelError, Message: ".glut metadata is not a map"}}
 	}
 
-	return pipelineRoot, glutMap, nil
+	return pipelineDoc, glutMap, nil
 }
 
 func lintGlutKeys(filePath string, glutMap map[string]interface{}) []LintError {
@@ -174,4 +176,3 @@ func lintSetup(filePath string, glutMap map[string]interface{}) []LintError {
 	}
 	return lints
 }
-

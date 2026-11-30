@@ -1365,3 +1365,42 @@ func TestResolveGlutBinPath(t *testing.T) {
 		}
 	})
 }
+
+func TestRunRejectsUnknownLocalIncludeInput(t *testing.T) {
+	t.Parallel()
+	env := newRunnerTestEnv(t)
+	env.writeRawFile(t, "template.yml", `spec:
+  inputs:
+    known:
+      default: x
+---
+included:
+  script: echo ok
+`)
+	env.writeTestFile(t, "tests/probe.yml", `include:
+  local: template.yml
+  inputs:
+    bogus_input: extra
+---
+.glut:
+  name: local include inputs
+  setup:
+    docker: false
+  assert:
+    job:
+      included:
+        exit-status: 0
+`)
+
+	result, exitCode := Run(context.Background(), []string{"tests"}, env.opts())
+	if exitCode != ExitTestFailed || len(result.Tests) != 1 {
+		t.Fatalf("Run() = %#v, exit = %d", result, exitCode)
+	}
+	test := result.Tests[0]
+	if test.Error == nil || !strings.Contains(test.Error.Error(), `local include "template.yml": unknown input "bogus_input"`) {
+		t.Fatalf("Run() test error = %v, want unknown include input", test.Error)
+	}
+	if len(test.JobOutputs) != 0 || len(test.Failures) != 0 {
+		t.Fatalf("Run() executed the invalid pipeline: %#v", test)
+	}
+}
