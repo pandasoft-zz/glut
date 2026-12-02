@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -203,5 +205,20 @@ func TestVersionCommandPrintsVersion(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "glut v") || !strings.Contains(out.String(), "commit:") {
 		t.Fatalf("version output = %q", out.String())
+	}
+}
+
+func TestVersionCommandReturnsOutputError(t *testing.T) {
+	t.Parallel()
+	reader, writer := io.Pipe()
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	root := newRootCmd()
+	root.SetOut(writer)
+	root.SetErr(io.Discard)
+	root.SetArgs([]string{"version"})
+	if err := root.Execute(); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("version error = %v, want closed pipe", err)
 	}
 }

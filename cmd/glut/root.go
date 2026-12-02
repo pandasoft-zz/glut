@@ -189,8 +189,11 @@ func newVersionCmd() *cobra.Command {
 		Short:   "Print version",
 		Long:    "Print the GLUT version and build commit.",
 		Example: `  glut version`,
-		Run: func(cmd *cobra.Command, args []string) {
-			fmt.Fprintf(cmd.OutOrStdout(), "glut %s (commit: %s, built: unknown)\n", version, commit)
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "glut %s (commit: %s, built: unknown)\n", version, commit); err != nil {
+				return fmt.Errorf("print version: %w", err)
+			}
+			return nil
 		},
 	}
 }
