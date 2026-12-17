@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/pandasoft-zz/glut/internal/config"
+	"github.com/pandasoft-zz/glut/internal/docker"
 )
 
 const (
@@ -27,10 +28,16 @@ const (
 	dependencyOptional = "optional"
 )
 
+// ErrInterrupted indicates the run context was cancelled (e.g. SIGINT)
+// before gitlab-ci-local finished, as opposed to a timeout or a normal
+// command failure. Callers should treat this as an aborted run, never as
+// a passed or normally-failed test.
+var ErrInterrupted = errors.New("run interrupted")
+
 var (
 	gitlabOutputLineRE   = regexp.MustCompile(`^(.+?) > (.*)$`)
 	gitlabFinishedLineRE = regexp.MustCompile(`^(.+?) finished in .*\s+(PASS|FAIL|WARN)(?:\s+([0-9]+))?\s*$`)
-	gitlabSummaryLineRE  = regexp.MustCompile(`^\s*(PASS|FAIL)\s+(.+?)\s*$`)
+	gitlabSummaryLineRE  = regexp.MustCompile(`^\s*(PASS|FAIL)\s{2,}(.+?)\s*$`)
 )
 
 type ExecutorConfig struct {
@@ -49,6 +56,12 @@ type ExecutorConfig struct {
 	DockerExtraHosts    []string
 	HostEnv             []string // nil falls back to os.Environ()
 	KeepDockerResources bool     // pass --cleanup=false; caller owns volume cleanup
+	// MonitorVolume is the named Docker volume to watch for container output via
+	// `docker events`/`docker logs`. Left empty when the workspace uses a bind
+	// mount instead of a named volume, since a host path can never match a real
+	// volume name and the monitor would run for the whole pipeline capturing
+	// nothing.
+	MonitorVolume string
 	// GitConfigEnv holds extra git configuration injected into the gitlab-ci-local
 	// process environment via GIT_CONFIG_COUNT/KEY_n/VALUE_n. Used by integration
 	// mode to redirect `include: component:` fetches at a real git remote with
@@ -75,6 +88,9 @@ type JobOutput struct {
 	// Executed reports whether the job actually ran in the pipeline. A job can
 	// be present but not executed (e.g. `when: manual`).
 	Executed bool
+	// StatusKnown is false when only the job's output was recovered.
+	StatusKnown    bool
+	allowedFailure bool
 }
 
 // JobListEntry is one job from `gitlab-ci-local --list-json`.
@@ -95,9 +111,8 @@ func Run(ctx context.Context, cfg ExecutorConfig) (RunResult, error) {
 	args = append(args, envArgs(cfg.EnvVars)...)
 	args = append(args, unsetArgs(cfg.UnsetVars)...)
 	var monitor *dockerOutputMonitor
-	if cfg.UseDocker && len(cfg.DockerVolumes) > 0 {
-		volName := strings.SplitN(cfg.DockerVolumes[0], ":", 2)[0]
-		monitor = startDockerOutputMonitor(runCtx, volName)
+	if cfg.UseDocker && cfg.MonitorVolume != "" {
+		monitor = startDockerOutputMonitor(runCtx, cfg.MonitorVolume, cfg.HostEnv)
 	}
 
 	stdout, stderr, err := runCommand(runCtx, cfg, args...)
@@ -119,13 +134,53 @@ func Run(ctx context.Context, cfg ExecutorConfig) (RunResult, error) {
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			return result, fmt.Errorf("run gitlab-ci-local: test timeout after %s", cfg.Timeout)
 		}
-		if len(result.Jobs) > 0 {
-			return result, nil
+		if runCtx.Err() != nil {
+			return result, fmt.Errorf("run gitlab-ci-local: %w", ErrInterrupted)
 		}
-		return result, fmt.Errorf("run gitlab-ci-local: %w", err)
 	}
 
+	var unknown []string
+	var failedJob bool
+	for name, job := range result.Jobs {
+		if !job.StatusKnown {
+			unknown = append(unknown, name)
+		} else if job.ExitStatus != 0 && !job.allowedFailure {
+			failedJob = true
+		}
+	}
+	// Only a confirmed job failure can explain a nonzero process exit.
+	if err != nil && (!failedJob || len(unknown) > 0) {
+		return result, fmt.Errorf("run gitlab-ci-local: %w", err)
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		detail := fmt.Sprintf("missing job status for %q", unknown)
+		if len(unknown) == len(result.Jobs) {
+			detail = "no job status lines matched for " + fmt.Sprintf("%q", unknown)
+		}
+		return result, fmt.Errorf(
+			"parse gitlab-ci-local job results: %s (installed version: %s, GLUT is tested with %s)",
+			detail, installedGCLVersion(cfg.HostEnv), config.TestedGCLVersion)
+	}
 	return result, nil
+}
+
+// installedGCLVersion returns the version reported by the gitlab-ci-local
+// binary, for diagnostics when its output cannot be parsed. Best-effort:
+// any failure returns "unknown".
+func installedGCLVersion(hostEnv []string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, resolveExecutable("gitlab-ci-local", hostEnv), "--version")
+	cmd.Env = hostEnv
+	out, err := cmd.Output()
+	if err != nil {
+		return "unknown"
+	}
+	if version := strings.TrimSpace(string(out)); version != "" {
+		return version
+	}
+	return "unknown"
 }
 
 func ListJobs(ctx context.Context, cfg ExecutorConfig) ([]JobListEntry, error) {
@@ -232,6 +287,8 @@ func runCommand(ctx context.Context, cfg ExecutorConfig, args ...string) (string
 		cmd := exec.CommandContext(ctx, binaryPath, args...)
 		cmd.Dir = cfg.WorkspacePath
 		cmd.Env = buildCommandEnv(cfg)
+		cmd.WaitDelay = 5 * time.Second
+		setProcessGroup(cmd)
 
 		var stdout bytes.Buffer
 		var stderr bytes.Buffer
@@ -424,7 +481,9 @@ func parseJobMarkers(jobs map[string]JobOutput, raw string) {
 }
 
 func parseJobMarker(line string) (JobOutput, bool) {
-	job := JobOutput{Present: true}
+	// Markers are an explicit test protocol: the emitter controls the status
+	// deliberately (absence of exit= means 0), so it always counts as known.
+	job := JobOutput{Present: true, StatusKnown: true}
 	parts := strings.Split(line, "|")
 	for _, part := range parts[1:] {
 		key, value, ok := strings.Cut(part, "=")
@@ -462,28 +521,28 @@ func parseGitLabOutput(jobs map[string]JobOutput, raw string, stream string) {
 		if matches := gitlabFinishedLineRE.FindStringSubmatch(line); len(matches) == 4 {
 			job := ensureJob(jobs, strings.TrimSpace(matches[1]))
 			job.ExitStatus = statusFromGitLab(matches[2], matches[3])
+			job.allowedFailure = matches[2] == "WARN"
+			job.StatusKnown = true
 			jobs[job.Name] = job
 			continue
 		}
 
 		if matches := gitlabSummaryLineRE.FindStringSubmatch(line); len(matches) == 3 {
 			jobName := strings.TrimSpace(matches[2])
-			if strings.Contains(jobName, " ") {
-				continue
-			}
 			job := ensureJob(jobs, jobName)
 			if matches[1] == "PASS" {
 				job.ExitStatus = 0
 			} else if job.ExitStatus == 0 {
 				job.ExitStatus = 1
 			}
+			job.StatusKnown = true
 			jobs[job.Name] = job
 			continue
 		}
 
 		if matches := gitlabOutputLineRE.FindStringSubmatch(line); len(matches) == 3 {
 			jobName := strings.TrimSpace(matches[1])
-			if strings.HasPrefix(jobName, ">") || strings.Contains(jobName, " ") {
+			if strings.HasPrefix(jobName, ">") {
 				continue
 			}
 			// Skip gcl heartbeat messages — not real container output.
@@ -517,8 +576,8 @@ func mergeJobLogs(jobs map[string]JobOutput, workspacePath string) {
 			continue
 		}
 		encoded := strings.TrimSuffix(entry.Name(), ".log")
-		jobName, err := url.PathUnescape(encoded)
-		if err != nil {
+		jobName := jobNameFromStorage(jobs, encoded)
+		if jobName == "" {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(logDir, entry.Name()))
@@ -531,6 +590,21 @@ func mergeJobLogs(jobs map[string]JobOutput, workspacePath string) {
 		job.Stdout = string(data)
 		jobs[jobName] = job
 	}
+}
+
+// GCL uses a lossy encoding for job names on disk. Match the names from
+// console output before falling back to the legacy URL-decoded name.
+func jobNameFromStorage(jobs map[string]JobOutput, encoded string) string {
+	if _, ok := jobs[encoded]; ok {
+		return encoded
+	}
+	for name := range jobs {
+		if docker.GCLStorageName(name) == encoded {
+			return name
+		}
+	}
+	name, _ := url.PathUnescape(encoded)
+	return name
 }
 
 func ensureJob(jobs map[string]JobOutput, name string) JobOutput {
@@ -576,7 +650,12 @@ func parseJobListJSON(stdout string, stderr string) ([]JobListEntry, error) {
 		}
 		start := offset + idx
 		entries = nil
-		if err := json.Unmarshal([]byte(raw[start:]), &entries); err != nil {
+		// A Decoder (not json.Unmarshal) only consumes one JSON value and
+		// tolerates trailing bytes — gitlab-ci-local can print a diagnostic
+		// line after the job array, which json.Unmarshal would otherwise
+		// reject as invalid, making the entire call fail even though the
+		// array itself parsed fine.
+		if err := json.NewDecoder(strings.NewReader(raw[start:])).Decode(&entries); err != nil {
 			if parseErr == nil {
 				parseErr = err
 			}
