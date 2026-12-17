@@ -254,9 +254,8 @@ func coverageForFile(file *parser.TestFile) *coverage {
 
 // pipelineJobNames returns the job names defined at the top level of the
 // parsed pipeline document. Returns nil when the pipeline pulls in jobs
-// dynamically via include: or is itself a CI/CD component (spec:), since job
-// names cannot be resolved without executing it — reporting a bogus 0/0
-// coverage would be misleading. Job names come only from the pipeline
+// dynamically via include:, spec: or parallel:. Static coverage cannot
+// count the jobs these pipelines create. Job names come only from the pipeline
 // mapping, not from assert.job: unioning them in let a typo'd assert name
 // inflate both the numerator and denominator of the coverage ratio.
 func pipelineJobNames(file *parser.TestFile) []string {
@@ -275,7 +274,11 @@ func pipelineJobNames(file *parser.TestFile) []string {
 	}
 
 	names := make([]string, 0, len(root))
-	for key := range root {
+	for key, value := range root {
+		definition, _ := value.(map[string]interface{})
+		if _, parallel := definition["parallel"]; parallel && !parser.IsReservedTopLevelKey(key) {
+			return nil
+		}
 		if strings.HasPrefix(key, ".") || parser.IsReservedTopLevelKey(key) {
 			continue
 		}

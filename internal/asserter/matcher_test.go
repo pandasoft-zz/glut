@@ -264,3 +264,40 @@ func TestMatchValueDirectArraySubset(t *testing.T) {
 		t.Fatalf("expected subset match to pass, got %+v", got)
 	}
 }
+
+func TestListMatchersFindDistinctMatchesInAnyOrder(t *testing.T) {
+	items := []any{map[string]any{"match-regexp": "^a"}, "abc"}
+	for _, expected := range []any{items, map[string]any{"contain-elements": items}, map[string]any{"consist-of": items}} {
+		for _, actual := range [][]any{{"abc", "ax"}, {"ax", "abc"}} {
+			if state := matchValue(expected, actual); !state.Passed {
+				t.Errorf("matchValue(%v, %v) = %+v, want a match", expected, actual, state)
+			}
+		}
+	}
+}
+
+func TestNestedMatchersKeepConfigErrors(t *testing.T) {
+	bad := map[string]any{"match-regexp": "["}
+	for _, op := range []string{"contain-elements", "consist-of"} {
+		expected := map[string]any{"not": map[string]any{op: []any{bad}}}
+		if state := matchValue(expected, []any{"abc"}); state.Passed || !state.IsError {
+			t.Errorf("%s = %+v, want a config error", op, state)
+		}
+	}
+	for _, op := range []string{"and", "or"} {
+		for _, order := range [][]any{{"abc", bad}, {bad, "abc"}, {"no-match", bad}} {
+			if state := matchValue(map[string]any{op: order}, "abc"); state.Passed || !state.IsError {
+				t.Errorf("%s %v = %+v, want a config error", op, order, state)
+			}
+		}
+	}
+	for _, tc := range []struct{ expected, actual any }{
+		{map[string]any{"not": []any{bad}}, []any{"abc"}},
+		{map[string]any{"not": map[string]any{"contain-element": bad}}, []any{}},
+		{map[string]any{"not": map[string]any{"gjson": map[string]any{"key": bad}}}, map[string]any{"key": "abc"}},
+	} {
+		if state := matchValue(tc.expected, tc.actual); state.Passed || !state.IsError {
+			t.Errorf("matchValue(%v, %v) = %+v, want a config error", tc.expected, tc.actual, state)
+		}
+	}
+}

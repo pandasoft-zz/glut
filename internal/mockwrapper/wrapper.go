@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pandasoft-zz/glut/internal/config"
@@ -92,21 +93,13 @@ func RunWithOptions(opts RunOptions) int {
 		return 127
 	}
 
-	stdin, capture := teeStdin(opts.Stdin)
-
 	realPath := realBinaryPath(realDir, name)
 	cmd := exec.Command(realPath, opts.Args[1:]...)
-	cmd.Stdin = stdin
 	cmd.Stdout = opts.Stdout
 	cmd.Stderr = opts.Stderr
 	cmd.Env = opts.Environ
-	// stdin is a non-*os.File reader, so os/exec runs a copy goroutine and
-	// Wait blocks until it returns. If the real binary exits without draining
-	// stdin while the producer keeps the pipe open, that goroutine would hang
-	// forever; WaitDelay bounds the wait and closes the pipe to unblock it.
 	cmd.WaitDelay = time.Second
-
-	runErr := cmd.Run()
+	stdinContent, runErr := runWithCapturedStdin(cmd, opts.Stdin)
 
 	call := BinaryCall{
 		Timestamp: opts.Now().UTC().Format(time.RFC3339Nano),
@@ -115,7 +108,7 @@ func RunWithOptions(opts RunOptions) int {
 		CWD:       currentDir(),
 		Name:      name,
 		Args:      append([]string(nil), opts.Args[1:]...),
-		Stdin:     capture.buf.String(),
+		Stdin:     stdinContent,
 	}
 	if logDir := env[config.EnvMockLogDir]; logDir != "" {
 		if err := appendBinaryCall(logDir, call); err != nil {
@@ -282,11 +275,14 @@ const maxCapturedStdinBytes = 10 << 20 // 10 MiB
 // cappedWriter accumulates up to limit bytes and silently discards the rest,
 // always reporting a full write so it never breaks the TeeReader it backs.
 type cappedWriter struct {
+	mu    sync.Mutex
 	buf   bytes.Buffer
 	limit int
 }
 
 func (c *cappedWriter) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if remaining := c.limit - c.buf.Len(); remaining > 0 {
 		if len(p) < remaining {
 			remaining = len(p)
@@ -310,6 +306,40 @@ func teeStdin(stdin io.Reader) (io.Reader, *cappedWriter) {
 		}
 	}
 	return io.TeeReader(stdin, capture), capture
+}
+
+func (c *cappedWriter) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+// A file passed to os/exec is inherited directly. This lets Wait return
+// even when the input reader is still waiting for the producer.
+func runWithCapturedStdin(cmd *exec.Cmd, source io.Reader) (string, error) {
+	reader, capture := teeStdin(source)
+	if file, ok := reader.(*os.File); ok {
+		cmd.Stdin = file
+		return "", cmd.Run()
+	}
+
+	input, writer, err := os.Pipe()
+	if err != nil {
+		return "", fmt.Errorf("open mock stdin pipe: %w", err)
+	}
+	defer func() { _ = input.Close() }()
+	go func() {
+		defer func() { _ = writer.Close() }()
+		// The child may exit without reading all input.
+		_, _ = io.Copy(writer, reader)
+	}()
+
+	cmd.Stdin = input
+	err = cmd.Run()
+	// Close the pipe instead of waiting for a read from the producer. The
+	// reader belongs to the caller, which may keep it open after this call.
+	_ = writer.Close()
+	return capture.String(), err
 }
 
 func appendBinaryCall(logDir string, call BinaryCall) (err error) {

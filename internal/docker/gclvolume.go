@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"encoding/base64"
 	"net/url"
 	"regexp"
 )
@@ -25,3 +26,12 @@ func GCLJobName(vol string) (string, bool) {
 	}
 	return m[1], true
 }
+
+// GCLStorageName uses gitlab-ci-local's encoding for volume and log names.
+func GCLStorageName(name string) string {
+	return gclUnsafeName.ReplaceAllStringFunc(name, func(part string) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(part))
+	})
+}
+
+var gclUnsafeName = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)

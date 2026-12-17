@@ -85,38 +85,60 @@ func matchValue(expected any, actual any) matchState {
 
 	if expectedSlice, ok := toSlice(expected); ok {
 		actualSlice, actualOK := toSlice(actual)
-		if !actualOK {
-			return matchState{Expected: expected, Actual: actual}
+		state := matchList(expectedSlice, actualSlice)
+		if state.IsError || actualOK && state.Passed {
+			return state
 		}
-		// A bare list matches as a subset: every expected item must be
-		// present, but actual may have extra items (see assert-syntax.md).
-		// used-flags prevent a single actual item from satisfying more than
-		// one expected item, so a duplicated expected value (e.g.
-		// ["--flag", "--flag"]) requires two matching actual occurrences.
-		used := make([]bool, len(actualSlice))
-		for _, item := range expectedSlice {
-			found := false
-			for index, actualItem := range actualSlice {
-				if used[index] {
-					continue
-				}
-				if matchValue(item, actualItem).Passed {
-					used[index] = true
-					found = true
-					break
-				}
-			}
-			if !found {
-				return matchState{Expected: expected, Actual: actual}
-			}
-		}
-		return matchState{Passed: true}
+		return matchState{Expected: expected, Actual: actual}
 	}
 
 	if deepEqualValue(expected, actual) {
 		return matchState{Passed: true}
 	}
 	return matchState{Expected: expected, Actual: actual}
+}
+
+// matchList assigns each expected value a different actual value. When a
+// new matcher needs a used value, move its previous match if possible.
+func matchList(expected, actual []any) matchState {
+	candidates := make([][]int, len(expected))
+	for i, item := range expected {
+		if len(actual) == 0 {
+			if state := matchValue(item, nil); state.IsError {
+				return state
+			}
+		}
+		for j, value := range actual {
+			state := matchValue(item, value)
+			if state.IsError {
+				return state
+			}
+			if state.Passed {
+				candidates[i] = append(candidates[i], j)
+			}
+		}
+	}
+	owners := make([]int, len(actual))
+	var assign func(int, []bool) bool
+	assign = func(i int, visited []bool) bool {
+		for _, j := range candidates[i] {
+			if visited[j] {
+				continue
+			}
+			visited[j] = true
+			if owners[j] == 0 || assign(owners[j]-1, visited) {
+				owners[j] = i + 1
+				return true
+			}
+		}
+		return false
+	}
+	for i := range expected {
+		if !assign(i, make([]bool, len(actual))) {
+			return matchState{}
+		}
+	}
+	return matchState{Passed: true}
 }
 
 func isSpecialStringMatcher(value string) bool {
@@ -152,12 +174,12 @@ func runMatcher(name string, expected any, actual any) matchState {
 	case "match-regexp":
 		actualString, ok := actual.(string)
 		expectedString, expectedOK := expected.(string)
-		if ok && expectedOK {
+		if expectedOK {
 			pattern, err := regexp.Compile(expectedString)
 			if err != nil {
 				return matchState{Expected: fmt.Sprintf("valid regexp %q", expectedString), Actual: err.Error(), IsError: true}
 			}
-			if pattern.MatchString(actualString) {
+			if ok && pattern.MatchString(actualString) {
 				return matchState{Passed: true}
 			}
 		}
@@ -182,68 +204,17 @@ func runMatcher(name string, expected any, actual any) matchState {
 		}
 	case "contain-element":
 		actualSlice, ok := toSlice(actual)
-		if ok {
-			for _, item := range actualSlice {
-				if matchValue(expected, item).Passed {
-					return matchState{Passed: true}
-				}
-			}
+		state := matchList([]any{expected}, actualSlice)
+		if state.IsError || ok && state.Passed {
+			return state
 		}
-	case "contain-elements":
+	case "contain-elements", "consist-of":
 		expectedSlice, expectedOK := toSlice(expected)
 		actualSlice, actualOK := toSlice(actual)
-		if expectedOK && actualOK {
-			// used-flags prevent a single actual item from satisfying more
-			// than one expected item (same reuse flaw as the bare-list
-			// matcher above; consist-of below already does this).
-			used := make([]bool, len(actualSlice))
-			allFound := true
-			for _, expectedItem := range expectedSlice {
-				found := false
-				for index, actualItem := range actualSlice {
-					if used[index] {
-						continue
-					}
-					if matchValue(expectedItem, actualItem).Passed {
-						used[index] = true
-						found = true
-						break
-					}
-				}
-				if !found {
-					allFound = false
-					break
-				}
-			}
-			if allFound {
-				return matchState{Passed: true}
-			}
-		}
-	case "consist-of":
-		expectedSlice, expectedOK := toSlice(expected)
-		actualSlice, actualOK := toSlice(actual)
-		if expectedOK && actualOK && len(expectedSlice) == len(actualSlice) {
-			used := make([]bool, len(actualSlice))
-			matched := true
-			for _, expectedItem := range expectedSlice {
-				found := false
-				for index, actualItem := range actualSlice {
-					if used[index] {
-						continue
-					}
-					if matchValue(expectedItem, actualItem).Passed {
-						used[index] = true
-						found = true
-						break
-					}
-				}
-				if !found {
-					matched = false
-					break
-				}
-			}
-			if matched {
-				return matchState{Passed: true}
+		if expectedOK {
+			state := matchList(expectedSlice, actualSlice)
+			if state.IsError || actualOK && state.Passed && (name == "contain-elements" || len(expectedSlice) == len(actualSlice)) {
+				return state
 			}
 		}
 	case "have-len":
@@ -266,13 +237,13 @@ func runMatcher(name string, expected any, actual any) matchState {
 	case "semver-constraint":
 		actualString, ok := actual.(string)
 		expectedString, expectedOK := expected.(string)
-		if ok && expectedOK {
+		if expectedOK {
 			constraint, err := semver.NewConstraint(expectedString)
 			if err != nil {
 				return matchState{Expected: fmt.Sprintf("valid semver constraint %q", expectedString), Actual: err.Error(), IsError: true}
 			}
 			version, err := semver.NewVersion(actualString)
-			if err == nil && constraint.Check(version) {
+			if ok && err == nil && constraint.Check(version) {
 				return matchState{Passed: true}
 			}
 		}
@@ -283,48 +254,38 @@ func runMatcher(name string, expected any, actual any) matchState {
 			if err != nil {
 				return matchState{Expected: expected, Actual: err.Error(), IsError: true}
 			}
+			result := matchState{Passed: true}
 			for path, childExpected := range paths {
 				value := gjson.GetBytes(payload, path)
-				if !value.Exists() {
-					return matchState{Expected: fmt.Sprintf("gjson path %s to exist", path), Actual: "missing"}
-				}
-				if !matchValue(childExpected, gjsonValue(value)).Passed {
-					return matchState{Expected: map[string]any{path: childExpected}, Actual: map[string]any{path: gjsonValue(value)}}
-				}
-			}
-			return matchState{Passed: true}
-		}
-	case "and":
-		items, ok := toSlice(expected)
-		if ok {
-			for _, item := range items {
-				state := matchValue(item, actual)
-				if !state.Passed {
+				state := matchValue(childExpected, gjsonValue(value))
+				if state.IsError {
 					return state
 				}
+				if !value.Exists() {
+					result = matchState{Expected: fmt.Sprintf("gjson path %s to exist", path), Actual: "missing"}
+				} else if !state.Passed {
+					result = matchState{Expected: map[string]any{path: childExpected}, Actual: map[string]any{path: gjsonValue(value)}}
+				}
 			}
-			return matchState{Passed: true}
+			return result
 		}
-	case "or":
+	case "and", "or":
 		items, ok := toSlice(expected)
 		if ok {
-			last := matchState{Expected: expected, Actual: actual}
-			sawError := false
+			result := matchState{Passed: name == "and", Expected: expected, Actual: actual}
 			for _, item := range items {
 				state := matchValue(item, actual)
-				if state.Passed {
-					return matchState{Passed: true}
-				}
 				if state.IsError {
-					sawError = true
+					return state
 				}
-				last = state
+				if name == "and" && !state.Passed {
+					result = state
+				}
+				if name == "or" && state.Passed {
+					result = state
+				}
 			}
-			// A broken branch anywhere in the or must not be lost just because
-			// a later branch was a plain mismatch — otherwise not: {or: [...]}
-			// could invert a config error into a pass.
-			last.IsError = last.IsError || sawError
-			return last
+			return result
 		}
 	case "not":
 		state := matchValue(expected, actual)

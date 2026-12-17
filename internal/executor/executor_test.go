@@ -1165,3 +1165,34 @@ func TestResolveExecutable(t *testing.T) {
 		}
 	})
 }
+
+func TestRunRejectsIncompleteJobStatuses(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, output, exit, wantError string
+	}{
+		{"missing status after exit zero", "unknown > output", "0", "unknown"},
+		{"missing status after command failure", "unknown > output", "23", "exit status 23"},
+		{"only a passing job after command failure", "", "23", "exit status 23"},
+		{"known job failure", "known-failure finished in 19 ms  FAIL 7", "1", ""},
+		{"allowed failure cannot explain command failure", "warning finished in 19 ms  WARN 7", "23", "exit status 23"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			script := "#!/bin/sh\nprintf '%s\\n' ' PASS  build: [linux]' '" + tc.output + "'\nexit " + tc.exit + "\n"
+			if err := writeExecutable(dir, "gitlab-ci-local", script); err != nil {
+				t.Fatal(err)
+			}
+			result, err := Run(context.Background(), ExecutorConfig{
+				WorkspacePath: dir,
+				HostEnv:       []string{"PATH=" + joinPath(dir, os.Getenv("PATH"))},
+			})
+			if tc.wantError == "" && err != nil || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("Run() error = %v, want %q", err, tc.wantError)
+			}
+			if !result.Jobs["build: [linux]"].StatusKnown {
+				t.Fatalf("matrix job status was lost: %#v", result.Jobs)
+			}
+		})
+	}
+}

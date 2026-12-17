@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestShellMockWrapperCapturesStdin guards against the Docker shell mock
@@ -46,7 +48,8 @@ func TestShellMockWrapperCapturesStdin(t *testing.T) {
 		"GLUT_MOCK_LOG_DIR="+logDir,
 		"GLUT_MOCK_BIN_REAL="+realDir,
 	)
-	cmd.Stdin = strings.NewReader("hello stdin")
+	input := "hello \"stdin\\\t\x00\n\n"
+	cmd.Stdin = strings.NewReader(input)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("wrapper run failed: %v; output: %s", err, out)
@@ -69,8 +72,8 @@ func TestShellMockWrapperCapturesStdin(t *testing.T) {
 	if call.Name != "mytool" {
 		t.Fatalf("name = %q, want mytool", call.Name)
 	}
-	if call.Stdin != "hello stdin" {
-		t.Fatalf("stdin = %q, want %q", call.Stdin, "hello stdin")
+	if call.Stdin != input {
+		t.Fatalf("stdin = %q, want %q", call.Stdin, input)
 	}
 
 	if entries, err := os.ReadDir(logDir); err == nil {
@@ -221,5 +224,54 @@ func TestReadLogsFromDockerVolumeFailsLoudOnMissingLogDir(t *testing.T) {
 	var infraErr *InfraError
 	if !errors.As(err, &infraErr) {
 		t.Fatalf("ReadLogsFromDockerVolume() error = %v (%T), want an *InfraError so the runner retries", err, err)
+	}
+}
+
+func TestShellMockWrapperReturnsWhileStdinStaysOpen(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the Docker shell wrapper runs on Linux")
+	}
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	if err := os.Mkdir(realDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := filepath.Join(dir, "mytool")
+	if err := os.WriteFile(wrapper, []byte(shellMockWrapper), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// The child reads one line and exits while the producer stays open.
+	real := "#!/bin/sh\nIFS= read -r line && printf '%s\\n' \"$line\"\n"
+	if err := os.WriteFile(filepath.Join(realDir, "mytool"), []byte(real), 0755); err != nil {
+		t.Fatal(err)
+	}
+	reader, producer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Close() }()
+	defer func() { _ = producer.Close() }()
+	if _, err := producer.WriteString("piped input\n"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, wrapper)
+	cmd.WaitDelay = time.Second
+	cmd.Env = append(os.Environ(), "GLUT_MOCK_BIN_REAL="+realDir, "GLUT_MOCK_LOG_DIR="+dir)
+	cmd.Stdin = reader
+	out, err := cmd.CombinedOutput()
+	if err != nil || string(out) != "piped input\n" {
+		t.Fatalf("wrapper output = %q, error = %v", out, err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "mytool.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var call struct {
+		Stdin string
+	}
+	if err := json.Unmarshal(data, &call); err != nil || call.Stdin != "piped input\n" {
+		t.Fatalf("captured stdin = %q, error = %v", call.Stdin, err)
 	}
 }

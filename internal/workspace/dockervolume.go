@@ -76,43 +76,63 @@ for a in "$@"; do
 done
 args_json="${args_json}]"
 
-# Buffer stdin to a temp file so it can both be captured for logging and
-# replayed to the real binary. Unlike the native Go wrapper (which streams
-# stdin via io.TeeReader so a still-open producer cannot block it), this
-# POSIX shell wrapper has no equivalent for tee-while-exec, so it must fully
-# drain stdin first — a producer that never sends EOF will block here.
-# Command substitution also strips trailing newlines from stdin_content,
-# unlike the byte-exact capture the Go wrapper performs.
-stdin_dir="${GLUT_MOCK_LOG_DIR:-/tmp}"
-mkdir -p "$stdin_dir" 2>/dev/null
-stdin_file="$stdin_dir/.${name}.stdin.${pid}"
-cat > "$stdin_file" 2>/dev/null
-stdin_content=$(cat "$stdin_file" 2>/dev/null)
-
-if [ -n "$GLUT_MOCK_LOG_DIR" ]; then
-    mkdir -p "$GLUT_MOCK_LOG_DIR" 2>/dev/null
-    barrier="$GLUT_MOCK_LOG_DIR/.${name}.jsonl.${pid}"
-    touch "$barrier" 2>/dev/null
-    cwd_esc=$(json_str "$cwd")
-    stdin_esc=$(json_str "$stdin_content")
-    name_esc=$(json_str "$name")
-    printf '{"ts":"%s","pid":%d,"ppid":%d,"cwd":"%s","name":"%s","args":%s,"stdin":"%s"}\n' \
-        "$ts" "$pid" "$ppid" "$cwd_esc" "$name_esc" "$args_json" "$stdin_esc" \
-        >> "$GLUT_MOCK_LOG_DIR/${name}.jsonl"
-    rm -f "$barrier" 2>/dev/null
-fi
-
 if [ -z "$GLUT_MOCK_BIN_REAL" ]; then
     printf 'mock wrapper: GLUT_MOCK_BIN_REAL not set\n' >&2
-    rm -f "$stdin_file" 2>/dev/null
     exit 127
 fi
-# Open the buffered stdin on fd 3 and unlink the backing file before exec —
-# the fd keeps the (now-nameless) file alive for the real binary to read,
-# so no cleanup code needs to run after the process image is replaced.
-exec 3< "$stdin_file"
-rm -f "$stdin_file" 2>/dev/null
-exec "$GLUT_MOCK_BIN_REAL/$name" "$@" <&3
+if [ -z "$GLUT_MOCK_LOG_DIR" ]; then
+    exec "$GLUT_MOCK_BIN_REAL/$name" "$@"
+fi
+
+mkdir -p "$GLUT_MOCK_LOG_DIR" || exit 127
+stdin_esc=
+if [ -t 0 ]; then
+    "$GLUT_MOCK_BIN_REAL/$name" "$@"
+    status=$?
+else
+    stdin_dir=$(mktemp -d "$GLUT_MOCK_LOG_DIR/.stdin.XXXXXX") || exit 127
+    stdin_file="$stdin_dir/data"
+    stdin_fifo="$stdin_dir/pipe"
+    log_fifo="$stdin_dir/log"
+    trap 'rm -f "$stdin_file" "$stdin_fifo" "$log_fifo"; rmdir "$stdin_dir"' EXIT
+    mkfifo "$stdin_fifo" "$log_fifo" || exit 127
+
+    # Limit the log but keep draining the copy while the child reads stdin.
+    { head -c 10485760; cat >/dev/null; } < "$log_fifo" > "$stdin_file" &
+    logger=$!
+    # fd 3 preserves stdin for the async command. fd 4 opens the job pipe.
+    exec 3<&0
+    tee /proc/self/fd/4 <&3 > "$log_fifo" 4>"$stdin_fifo" &
+    pump=$!
+    exec 3<&-
+    "$GLUT_MOCK_BIN_REAL/$name" "$@" < "$stdin_fifo"
+    status=$?
+    kill "$pump" 2>/dev/null || :
+    wait "$pump" 2>/dev/null || :
+    wait "$logger"
+
+    # Encode bytes from the file so command substitution keeps trailing newlines.
+    stdin_esc=$(od -An -v -tu1 "$stdin_file" | LC_ALL=C awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                b = $i + 0
+                if (b == 34 || b == 92) printf "\\%c", b
+                else if (b < 32 || b == 127) printf "\\u%04x", b
+                else printf "%c", b
+            }
+        }
+    ')
+fi
+
+barrier="$GLUT_MOCK_LOG_DIR/.${name}.jsonl.${pid}"
+touch "$barrier" 2>/dev/null
+cwd_esc=$(json_str "$cwd")
+name_esc=$(json_str "$name")
+printf '{"ts":"%s","pid":%d,"ppid":%d,"cwd":"%s","name":"%s","args":%s,"stdin":"%s"}\n' \
+    "$ts" "$pid" "$ppid" "$cwd_esc" "$name_esc" "$args_json" "$stdin_esc" \
+    >> "$GLUT_MOCK_LOG_DIR/${name}.jsonl"
+rm -f "$barrier" 2>/dev/null
+exit "$status"
 `
 
 // CreateDockerVolume creates a Docker named volume and populates it with the
@@ -310,6 +330,7 @@ func selectGCLArtifactVolumes(preRun, current, jobNames []string) []string {
 	want := make(map[string]struct{}, len(jobNames))
 	for _, name := range jobNames {
 		want[name] = struct{}{}
+		want[docker.GCLStorageName(name)] = struct{}{}
 	}
 
 	var out []string

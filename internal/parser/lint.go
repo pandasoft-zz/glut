@@ -291,7 +291,7 @@ func lintAssertJobsExistInPipeline(filePath string, glutMap map[string]interface
 
 	var lints []LintError
 	for _, jobName := range jobNames {
-		if _, ok := pipelineJobs[jobName]; ok {
+		if _, ok := pipelineJobs[jobName]; ok || isGeneratedJobName(jobName, pipelineJobs, pipelineRoot) {
 			continue
 		}
 		jobAssert, _ := jobMap[jobName].(map[string]interface{})
@@ -306,6 +306,25 @@ func lintAssertJobsExistInPipeline(filePath string, glutMap map[string]interface
 		})
 	}
 	return lints
+}
+
+// GCL uses "job: [value]" for matrix jobs and "job: [1/2]" for replicas.
+func isGeneratedJobName(name string, jobs map[string]struct{}, root map[string]interface{}) bool {
+	if !strings.HasSuffix(name, "]") {
+		return false
+	}
+	for base := range jobs {
+		if !strings.HasPrefix(name, base+": [") {
+			continue
+		}
+		job, _ := root[base].(map[string]interface{})
+		_, parallel := job["parallel"]
+		_, extends := job["extends"]
+		if parallel || extends {
+			return true
+		}
+	}
+	return false
 }
 
 func lintSetup(filePath string, glutMap map[string]interface{}) []LintError {
@@ -332,4 +351,3 @@ func lintSetup(filePath string, glutMap map[string]interface{}) []LintError {
 	}
 	return lints
 }
-

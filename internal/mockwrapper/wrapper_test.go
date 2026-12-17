@@ -167,7 +167,7 @@ func TestRunWithOptionsLogsAndPassesThroughStreams(t *testing.T) {
 // semantics documented in docs/reference/assert-syntax.md: the wrapper tees
 // stdin as it is streamed to the real binary (never draining before exec, which
 // would hang on a never-closing producer). A mock that consumes stdin has it
-// captured in full, and — because os/exec buffers the stream into the OS pipe —
+// captured in full, and — because the wrapper buffers the stream into an OS pipe —
 // a typical (small) input is captured in full even when the mock never reads
 // it. Only a payload larger than the OS pipe buffer that the mock never drains
 // could be captured only in part.
@@ -914,4 +914,32 @@ func contains(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestRunWithOptionsReturnsWhileStdinStaysOpen(t *testing.T) {
+	t.Parallel()
+	realDir := t.TempDir()
+	linkHelperBinary(t, filepath.Join(realDir, helperBinaryName("tool")))
+	input, producer := io.Pipe()
+	defer func() { _ = input.Close() }()
+	defer func() { _ = producer.Close() }()
+
+	done := make(chan int, 1)
+	go func() {
+		done <- RunWithOptions(RunOptions{
+			Args:    []string{"tool", "-test.run=TestHelperProcess", "--", "ignore-stdin"},
+			Stdin:   input,
+			Stdout:  io.Discard,
+			Stderr:  io.Discard,
+			Environ: append(os.Environ(), "GO_WANT_HELPER_PROCESS=1", config.EnvMockBinReal+"="+realDir),
+		})
+	}()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("mock exit code = %d, want 0", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("mock waited for EOF after the child exited")
+	}
 }

@@ -555,7 +555,6 @@ setup: "oops"
 	})
 }
 
-
 func TestLint_Errors(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -1030,5 +1029,36 @@ setup:
 
 	if !schemaErr || !setupErr {
 		t.Fatalf("Lint() schema error = %v, setup error = %v, lints = %#v", schemaErr, setupErr, lints)
+	}
+}
+
+func TestLintParallelJobNames(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "parallel.yml")
+	data := `build:
+  parallel:
+    matrix:
+      - OS: [linux, windows]
+  script: echo "$OS"
+unit tests:
+  parallel: 2
+  script: echo "$CI_NODE_INDEX"
+---
+.glut:
+  name: parallel jobs
+  assert:
+    job:
+      "build: [linux]":
+        exit-status: 0
+      "unit tests: [1/2]":
+        exit-status: 0
+      missing:
+        exit-status: 0
+`
+	if err := os.WriteFile(file, []byte(data), 0644); err != nil {
+		t.Fatal(err)
+	}
+	issues := Lint(file)
+	if len(issues) != 1 || !strings.Contains(issues[0].Message, "job.missing") {
+		t.Fatalf("Lint() = %+v, want only the missing job error", issues)
 	}
 }

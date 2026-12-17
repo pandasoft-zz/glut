@@ -833,3 +833,12 @@ func TestSortLintIssuesSameLevelDifferentCategory(t *testing.T) {
 		t.Fatalf("expected schema before semantic, got %s and %s", issues[0].Category, issues[1].Category)
 	}
 }
+
+func TestDoctorOmitsStaticCoverageForParallelJobs(t *testing.T) {
+	file := &parser.TestFile{
+		PipelineYAML: "build:\n  parallel: 2\n  script: echo ok\n",
+	}
+	if got := coverageForFile(file); got != nil {
+		t.Fatalf("coverageForFile() = %+v, want no static coverage", got)
+	}
+}

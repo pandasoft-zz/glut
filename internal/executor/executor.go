@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/pandasoft-zz/glut/internal/config"
+	"github.com/pandasoft-zz/glut/internal/docker"
 )
 
 const (
@@ -36,7 +37,7 @@ var ErrInterrupted = errors.New("run interrupted")
 var (
 	gitlabOutputLineRE   = regexp.MustCompile(`^(.+?) > (.*)$`)
 	gitlabFinishedLineRE = regexp.MustCompile(`^(.+?) finished in .*\s+(PASS|FAIL|WARN)(?:\s+([0-9]+))?\s*$`)
-	gitlabSummaryLineRE  = regexp.MustCompile(`^\s*(PASS|FAIL)\s+(.+?)\s*$`)
+	gitlabSummaryLineRE  = regexp.MustCompile(`^\s*(PASS|FAIL)\s{2,}(.+?)\s*$`)
 )
 
 type ExecutorConfig struct {
@@ -87,13 +88,9 @@ type JobOutput struct {
 	// Executed reports whether the job actually ran in the pipeline. A job can
 	// be present but not executed (e.g. `when: manual`).
 	Executed bool
-	// StatusKnown reports whether ExitStatus was actually recovered from the
-	// gitlab-ci-local output (a finished/summary status line or a GLUT_JOB
-	// marker), as opposed to being the zero default of a job reconstructed
-	// from output lines alone. Run refuses to report results when no job has
-	// a known status: silently defaulting every ExitStatus to 0 would turn a
-	// gitlab-ci-local output-format change into false PASSes.
-	StatusKnown bool
+	// StatusKnown is false when only the job's output was recovered.
+	StatusKnown    bool
+	allowedFailure bool
 }
 
 // JobListEntry is one job from `gitlab-ci-local --list-json`.
@@ -140,39 +137,32 @@ func Run(ctx context.Context, cfg ExecutorConfig) (RunResult, error) {
 		if runCtx.Err() != nil {
 			return result, fmt.Errorf("run gitlab-ci-local: %w", ErrInterrupted)
 		}
-		// A non-zero gitlab-ci-local exit with parsed job statuses means a
-		// job failed on its own merits — let the assertions judge that. Jobs
-		// reconstructed from output lines alone are not enough: without one
-		// known status we cannot tell a failed job from unparseable output.
-		if anyJobStatusKnown(result.Jobs) {
-			return result, nil
+	}
+
+	var unknown []string
+	var failedJob bool
+	for name, job := range result.Jobs {
+		if !job.StatusKnown {
+			unknown = append(unknown, name)
+		} else if job.ExitStatus != 0 && !job.allowedFailure {
+			failedJob = true
 		}
+	}
+	// Only a confirmed job failure can explain a nonzero process exit.
+	if err != nil && (!failedJob || len(unknown) > 0) {
 		return result, fmt.Errorf("run gitlab-ci-local: %w", err)
 	}
-
-	// Loud-failure guard: gitlab-ci-local succeeded and job output was
-	// captured, but no status line matched. Every ExitStatus would silently
-	// default to 0 (false PASSes), so fail with a version diagnostic instead.
-	// gitlab-ci-local has no machine-readable run result (only --list-json),
-	// which is why results are recovered from its human-oriented output.
-	if len(result.Jobs) > 0 && !anyJobStatusKnown(result.Jobs) {
-		return result, fmt.Errorf(
-			"parse gitlab-ci-local job results: job output was captured but no job status lines matched — the gitlab-ci-local output format may have changed (installed version: %s, GLUT is tested with %s)",
-			installedGCLVersion(cfg.HostEnv), config.TestedGCLVersion)
-	}
-
-	return result, nil
-}
-
-// anyJobStatusKnown reports whether at least one job's exit status was
-// actually recovered from the gitlab-ci-local output.
-func anyJobStatusKnown(jobs map[string]JobOutput) bool {
-	for _, job := range jobs {
-		if job.StatusKnown {
-			return true
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		detail := fmt.Sprintf("missing job status for %q", unknown)
+		if len(unknown) == len(result.Jobs) {
+			detail = "no job status lines matched for " + fmt.Sprintf("%q", unknown)
 		}
+		return result, fmt.Errorf(
+			"parse gitlab-ci-local job results: %s (installed version: %s, GLUT is tested with %s)",
+			detail, installedGCLVersion(cfg.HostEnv), config.TestedGCLVersion)
 	}
-	return false
+	return result, nil
 }
 
 // installedGCLVersion returns the version reported by the gitlab-ci-local
@@ -531,6 +521,7 @@ func parseGitLabOutput(jobs map[string]JobOutput, raw string, stream string) {
 		if matches := gitlabFinishedLineRE.FindStringSubmatch(line); len(matches) == 4 {
 			job := ensureJob(jobs, strings.TrimSpace(matches[1]))
 			job.ExitStatus = statusFromGitLab(matches[2], matches[3])
+			job.allowedFailure = matches[2] == "WARN"
 			job.StatusKnown = true
 			jobs[job.Name] = job
 			continue
@@ -538,9 +529,6 @@ func parseGitLabOutput(jobs map[string]JobOutput, raw string, stream string) {
 
 		if matches := gitlabSummaryLineRE.FindStringSubmatch(line); len(matches) == 3 {
 			jobName := strings.TrimSpace(matches[2])
-			if strings.Contains(jobName, " ") {
-				continue
-			}
 			job := ensureJob(jobs, jobName)
 			if matches[1] == "PASS" {
 				job.ExitStatus = 0
@@ -554,7 +542,7 @@ func parseGitLabOutput(jobs map[string]JobOutput, raw string, stream string) {
 
 		if matches := gitlabOutputLineRE.FindStringSubmatch(line); len(matches) == 3 {
 			jobName := strings.TrimSpace(matches[1])
-			if strings.HasPrefix(jobName, ">") || strings.Contains(jobName, " ") {
+			if strings.HasPrefix(jobName, ">") {
 				continue
 			}
 			// Skip gcl heartbeat messages — not real container output.
@@ -588,8 +576,8 @@ func mergeJobLogs(jobs map[string]JobOutput, workspacePath string) {
 			continue
 		}
 		encoded := strings.TrimSuffix(entry.Name(), ".log")
-		jobName, err := url.PathUnescape(encoded)
-		if err != nil {
+		jobName := jobNameFromStorage(jobs, encoded)
+		if jobName == "" {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(logDir, entry.Name()))
@@ -602,6 +590,21 @@ func mergeJobLogs(jobs map[string]JobOutput, workspacePath string) {
 		job.Stdout = string(data)
 		jobs[jobName] = job
 	}
+}
+
+// GCL uses a lossy encoding for job names on disk. Match the names from
+// console output before falling back to the legacy URL-decoded name.
+func jobNameFromStorage(jobs map[string]JobOutput, encoded string) string {
+	if _, ok := jobs[encoded]; ok {
+		return encoded
+	}
+	for name := range jobs {
+		if docker.GCLStorageName(name) == encoded {
+			return name
+		}
+	}
+	name, _ := url.PathUnescape(encoded)
+	return name
 }
 
 func ensureJob(jobs map[string]JobOutput, name string) JobOutput {

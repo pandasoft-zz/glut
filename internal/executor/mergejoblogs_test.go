@@ -22,11 +22,13 @@ func TestMergeJobLogsOverwritesStdoutFromLogFiles(t *testing.T) {
 	}
 	write("build.log", "full container output\n")
 	write("deploy%2Fweb.log", "deploy output\n") // URL-encoded job name
-	write("empty.log", "")                       // must be skipped
-	write("notes.txt", "not a log file")         // wrong extension, skipped
+	write("buildOiBblinuxXQ.log", "matrix output\n")
+	write("empty.log", "")               // must be skipped
+	write("notes.txt", "not a log file") // wrong extension, skipped
 
 	jobs := map[string]JobOutput{
-		"build": {Name: "build", Present: true, Stdout: "truncated", ExitStatus: 0, StatusKnown: true},
+		"build":          {Name: "build", Present: true, Stdout: "truncated", ExitStatus: 0, StatusKnown: true},
+		"build: [linux]": {Name: "build: [linux]", StatusKnown: true},
 	}
 	mergeJobLogs(jobs, workspace)
 
@@ -35,6 +37,12 @@ func TestMergeJobLogsOverwritesStdoutFromLogFiles(t *testing.T) {
 	}
 	if !jobs["build"].StatusKnown {
 		t.Fatal("merging a log file must not reset StatusKnown")
+	}
+	if got := jobs["build: [linux]"]; got.Stdout != "matrix output\n" || !got.StatusKnown {
+		t.Fatalf("matrix job = %#v, want to keep its status and recover stdout", got)
+	}
+	if _, ok := jobs["buildOiBblinuxXQ"]; ok {
+		t.Fatal("encoded name must not create another job")
 	}
 	deploy, ok := jobs["deploy/web"]
 	if !ok || deploy.Stdout != "deploy output\n" {

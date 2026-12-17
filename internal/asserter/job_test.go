@@ -35,10 +35,11 @@ func TestRunJobAssertsOutput(t *testing.T) {
 	results := Run(asserts, AssertContext{
 		JobOutputs: map[string]executor.JobOutput{
 			"build": {
-				ExitStatus: 0,
-				Stdout:     "from-stdout\n",
-				Stderr:     "from-stderr\n",
-				Executed:   true,
+				ExitStatus:  0,
+				StatusKnown: true,
+				Stdout:      "from-stdout\n",
+				Stderr:      "from-stderr\n",
+				Executed:    true,
 			},
 		},
 	})
@@ -62,10 +63,11 @@ func TestRunJobAssertsOutputFailsWhenPatternMissing(t *testing.T) {
 	results := Run(asserts, AssertContext{
 		JobOutputs: map[string]executor.JobOutput{
 			"build": {
-				ExitStatus: 0,
-				Stdout:     "stdout line\n",
-				Stderr:     "stderr line\n",
-				Executed:   true,
+				ExitStatus:  0,
+				StatusKnown: true,
+				Stdout:      "stdout line\n",
+				Stderr:      "stderr line\n",
+				Executed:    true,
 			},
 		},
 	})
@@ -93,10 +95,11 @@ func TestRunJobAsserts(t *testing.T) {
 	results := Run(asserts, AssertContext{
 		JobOutputs: map[string]executor.JobOutput{
 			"build:image": {
-				ExitStatus: 0,
-				Stdout:     "Building image\ntag: abc123\n",
-				Stderr:     "warn only\n",
-				Executed:   true,
+				ExitStatus:  0,
+				StatusKnown: true,
+				Stdout:      "Building image\ntag: abc123\n",
+				Stderr:      "warn only\n",
+				Executed:    true,
 			},
 		},
 	})
@@ -190,4 +193,21 @@ func TestRunJobAssertsFailFieldAssertsOnNotExecutedJob(t *testing.T) {
 	if failed != 1 {
 		t.Fatalf("expected one failing assertion for not-executed job, got %+v", results)
 	}
+}
+
+func TestUnknownJobExitStatusCannotPass(t *testing.T) {
+	results := Run(config.AssertConfig{
+		Job: map[string]config.JobAssert{"build": {ExitStatus: 0}},
+	}, AssertContext{
+		JobOutputs: map[string]executor.JobOutput{"build": {Present: true, Executed: true}},
+	})
+	for _, result := range results {
+		if result.Path == "assert.job.\"build\".exit-status" {
+			if result.Passed {
+				t.Fatal("an unknown status matched exit-status: 0")
+			}
+			return
+		}
+	}
+	t.Fatalf("exit status assertion missing: %+v", results)
 }

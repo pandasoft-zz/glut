@@ -189,10 +189,14 @@ func (m *dockerOutputMonitor) collectLogs(jobs map[string]JobOutput) {
 		if len(r.output) == 0 {
 			continue
 		}
-		job := jobs[r.jobName]
-		job.Name = r.jobName
+		name := jobNameFromStorage(jobs, r.jobName)
+		if name == "" {
+			continue
+		}
+		job := jobs[name]
+		job.Name = name
 		job.Stdout = string(r.output)
-		jobs[r.jobName] = job
+		jobs[name] = job
 	}
 }
 
