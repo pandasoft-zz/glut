@@ -35,9 +35,9 @@ const (
 var ErrInterrupted = errors.New("run interrupted")
 
 var (
-	gitlabOutputLineRE   = regexp.MustCompile(`^(.+?) > (.*)$`)
+	gitlabJobLineRE      = regexp.MustCompile(`^(.+?) ([$>])(?: (.*))?$`)
 	gitlabFinishedLineRE = regexp.MustCompile(`^(.+?) finished in .*\s+(PASS|FAIL|WARN)(?:\s+([0-9]+))?\s*$`)
-	gitlabSummaryLineRE  = regexp.MustCompile(`^\s*(PASS|FAIL)\s{2,}(.+?)\s*$`)
+	gitlabSummaryLineRE  = regexp.MustCompile(`^[ \t]+(PASS|FAIL)[ \t]{2,}(.+?)\s*$`)
 )
 
 type ExecutorConfig struct {
@@ -518,18 +518,8 @@ func parseGitLabOutput(jobs map[string]JobOutput, raw string, stream string) {
 			continue
 		}
 
-		if matches := gitlabFinishedLineRE.FindStringSubmatch(line); len(matches) == 4 {
-			job := ensureJob(jobs, strings.TrimSpace(matches[1]))
-			job.ExitStatus = statusFromGitLab(matches[2], matches[3])
-			job.allowedFailure = matches[2] == "WARN"
-			job.StatusKnown = true
-			jobs[job.Name] = job
-			continue
-		}
-
-		if matches := gitlabSummaryLineRE.FindStringSubmatch(line); len(matches) == 3 {
-			jobName := strings.TrimSpace(matches[2])
-			job := ensureJob(jobs, jobName)
+		if matches := gitlabSummaryLineRE.FindStringSubmatch(scanner.Text()); len(matches) == 3 {
+			job := ensureJob(jobs, strings.TrimSpace(matches[2]))
 			if matches[1] == "PASS" {
 				job.ExitStatus = 0
 			} else if job.ExitStatus == 0 {
@@ -540,22 +530,29 @@ func parseGitLabOutput(jobs map[string]JobOutput, raw string, stream string) {
 			continue
 		}
 
-		if matches := gitlabOutputLineRE.FindStringSubmatch(line); len(matches) == 3 {
+		// Read the first job marker before looking for a job status. A
+		// command echo may contain a redirection, and job output may look
+		// like a status line.
+		if matches := gitlabJobLineRE.FindStringSubmatch(line); len(matches) == 4 {
 			jobName := strings.TrimSpace(matches[1])
-			if strings.HasPrefix(jobName, ">") {
-				continue
-			}
-			// Skip gcl heartbeat messages — not real container output.
-			if matches[2] == "still running..." {
+			if matches[2] == "$" || strings.HasPrefix(jobName, ">") || matches[3] == "still running..." {
 				continue
 			}
 			job := ensureJob(jobs, jobName)
-			switch stream {
-			case "stderr":
-				job.Stderr = appendOutputLine(job.Stderr, matches[2])
-			default:
-				job.Stdout = appendOutputLine(job.Stdout, matches[2])
+			if stream == "stderr" {
+				job.Stderr = appendOutputLine(job.Stderr, matches[3])
+			} else {
+				job.Stdout = appendOutputLine(job.Stdout, matches[3])
 			}
+			jobs[job.Name] = job
+			continue
+		}
+
+		if matches := gitlabFinishedLineRE.FindStringSubmatch(line); len(matches) == 4 {
+			job := ensureJob(jobs, strings.TrimSpace(matches[1]))
+			job.ExitStatus = statusFromGitLab(matches[2], matches[3])
+			job.allowedFailure = matches[2] == "WARN"
+			job.StatusKnown = true
 			jobs[job.Name] = job
 		}
 	}

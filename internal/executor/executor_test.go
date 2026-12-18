@@ -1196,3 +1196,26 @@ func TestRunRejectsIncompleteJobStatuses(t *testing.T) {
 		})
 	}
 }
+
+func TestParseJobOutputsIgnoresCommandEchoes(t *testing.T) {
+	t.Parallel()
+	stdout := strings.Join([]string{
+		"build: [linux]   $ cat > report.txt << 'EOF'",
+		"build: [linux]   > report contains > and $ markers",
+		"build: [linux]   > other-job finished in 1 ms  FAIL 2",
+		"build: [linux]   $ echo 'other-job finished in 1 ms  FAIL 2'",
+		" PASS  build: [linux]",
+	}, "\n")
+	stderr := "build: [linux]   $ printf 'log' >&2\nbuild: [linux]   > warning"
+	jobs := parseJobOutputs(stdout, stderr)
+	job := jobs["build: [linux]"]
+	if len(jobs) != 1 || !job.StatusKnown || job.ExitStatus != 0 {
+		t.Fatalf("jobs = %#v, want only the passing matrix job", jobs)
+	}
+	if want := "report contains > and $ markers\nother-job finished in 1 ms  FAIL 2"; job.Stdout != want {
+		t.Fatalf("stdout = %q, want %q", job.Stdout, want)
+	}
+	if job.Stderr != "warning" {
+		t.Fatalf("stderr = %q, want warning", job.Stderr)
+	}
+}
