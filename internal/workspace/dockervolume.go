@@ -6,15 +6,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/pandasoft-zz/glut/internal/docker"
 	"github.com/pandasoft-zz/glut/internal/parser"
 )
 
@@ -77,22 +76,63 @@ for a in "$@"; do
 done
 args_json="${args_json}]"
 
-if [ -n "$GLUT_MOCK_LOG_DIR" ]; then
-    mkdir -p "$GLUT_MOCK_LOG_DIR" 2>/dev/null
-    barrier="$GLUT_MOCK_LOG_DIR/.${name}.jsonl.${pid}"
-    touch "$barrier" 2>/dev/null
-    cwd_esc=$(json_str "$cwd")
-    printf '{"ts":"%s","pid":%d,"ppid":%d,"cwd":"%s","name":"%s","args":%s,"stdin":""}\n' \
-        "$ts" "$pid" "$ppid" "$cwd_esc" "$name" "$args_json" \
-        >> "$GLUT_MOCK_LOG_DIR/${name}.jsonl"
-    rm -f "$barrier" 2>/dev/null
-fi
-
 if [ -z "$GLUT_MOCK_BIN_REAL" ]; then
     printf 'mock wrapper: GLUT_MOCK_BIN_REAL not set\n' >&2
     exit 127
 fi
-exec "$GLUT_MOCK_BIN_REAL/$name" "$@"
+if [ -z "$GLUT_MOCK_LOG_DIR" ]; then
+    exec "$GLUT_MOCK_BIN_REAL/$name" "$@"
+fi
+
+mkdir -p "$GLUT_MOCK_LOG_DIR" || exit 127
+stdin_esc=
+if [ -t 0 ]; then
+    "$GLUT_MOCK_BIN_REAL/$name" "$@"
+    status=$?
+else
+    stdin_dir=$(mktemp -d "$GLUT_MOCK_LOG_DIR/.stdin.XXXXXX") || exit 127
+    stdin_file="$stdin_dir/data"
+    stdin_fifo="$stdin_dir/pipe"
+    log_fifo="$stdin_dir/log"
+    trap 'rm -f "$stdin_file" "$stdin_fifo" "$log_fifo"; rmdir "$stdin_dir"' EXIT
+    mkfifo "$stdin_fifo" "$log_fifo" || exit 127
+
+    # Limit the log but keep draining the copy while the child reads stdin.
+    { head -c 10485760; cat >/dev/null; } < "$log_fifo" > "$stdin_file" &
+    logger=$!
+    # fd 3 preserves stdin for the async command. fd 4 opens the job pipe.
+    exec 3<&0
+    tee /proc/self/fd/4 <&3 > "$log_fifo" 4>"$stdin_fifo" &
+    pump=$!
+    exec 3<&-
+    "$GLUT_MOCK_BIN_REAL/$name" "$@" < "$stdin_fifo"
+    status=$?
+    kill "$pump" 2>/dev/null || :
+    wait "$pump" 2>/dev/null || :
+    wait "$logger"
+
+    # Encode bytes from the file so command substitution keeps trailing newlines.
+    stdin_esc=$(od -An -v -tu1 "$stdin_file" | LC_ALL=C awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                b = $i + 0
+                if (b == 34 || b == 92) printf "\\%c", b
+                else if (b < 32 || b == 127) printf "\\u%04x", b
+                else printf "%c", b
+            }
+        }
+    ')
+fi
+
+barrier="$GLUT_MOCK_LOG_DIR/.${name}.jsonl.${pid}"
+touch "$barrier" 2>/dev/null
+cwd_esc=$(json_str "$cwd")
+name_esc=$(json_str "$name")
+printf '{"ts":"%s","pid":%d,"ppid":%d,"cwd":"%s","name":"%s","args":%s,"stdin":"%s"}\n' \
+    "$ts" "$pid" "$ppid" "$cwd_esc" "$name_esc" "$args_json" "$stdin_esc" \
+    >> "$GLUT_MOCK_LOG_DIR/${name}.jsonl"
+rm -f "$barrier" 2>/dev/null
+exit "$status"
 `
 
 // CreateDockerVolume creates a Docker named volume and populates it with the
@@ -186,14 +226,16 @@ func ReadLogsFromDockerVolume(volName, workDir string) error {
 	runErr := tarCmd.Run()
 	_ = exec.Command("docker", "rm", ctrName).Run() // synchronous cleanup
 	if runErr != nil {
-		// Any non-empty stderr indicates a real Docker or tar error; propagate
-		// it so the caller can distinguish an infrastructure failure from an
-		// intentionally empty log directory (tar exits non-zero but stderr is
-		// empty in that case).
+		// CreateDockerVolume always populates an empty mock-logs directory, so
+		// "no mock calls yet" tars fine (exit 0) — a non-zero exit here is
+		// always a real failure (container OOM-killed, daemon race), never a
+		// benign empty-directory case. Wrap as InfraError so the runner's
+		// retry logic applies instead of silently returning "no logs" and
+		// turning binary.called assertions into false negatives.
 		if se := bytes.TrimSpace(stderr.Bytes()); len(se) > 0 {
-			return fmt.Errorf("read mock logs from volume: %w (%s)", runErr, se)
+			return &InfraError{Err: fmt.Errorf("read mock logs from volume: %w (%s)", runErr, se)}
 		}
-		return nil
+		return &InfraError{Err: fmt.Errorf("read mock logs from volume: %w", runErr)}
 	}
 
 	extractCmd := exec.Command("tar", "-xC", logDir)
@@ -270,27 +312,6 @@ func FetchArtifactsFromGCLVolumes(preRunVolumes, jobNames []string, workspaceDir
 	return firstErr
 }
 
-// gclBuildVolumeRE matches gitlab-ci-local's build-volume naming pattern,
-// gcl-<encodedJobName>-<jobId>-build, where jobId is a random number. This is
-// the single source of truth for parsing those names; the executor's log-capture
-// path reuses it by calling the exported GCLJobName below.
-var gclBuildVolumeRE = regexp.MustCompile(`^gcl-(.+)-\d+-build$`)
-
-// GCLJobName extracts the (URL-decoded) job name from a gcl-*-build volume name.
-// gitlab-ci-local URL-encodes characters outside [\w-] into the segment, so we
-// decode it to recover the original job name. Returns ok=false when the name
-// does not match the build-volume shape.
-func GCLJobName(vol string) (string, bool) {
-	m := gclBuildVolumeRE.FindStringSubmatch(vol)
-	if len(m) != 2 {
-		return "", false
-	}
-	if decoded, err := url.PathUnescape(m[1]); err == nil {
-		return decoded, true
-	}
-	return m[1], true
-}
-
 // selectGCLArtifactVolumes picks the gcl build volumes belonging to this run.
 // Because the jobId in the name is random, volume names cannot be predicted up
 // front. We instead keep volumes that are new since preRun, end in "-build", and
@@ -309,6 +330,7 @@ func selectGCLArtifactVolumes(preRun, current, jobNames []string) []string {
 	want := make(map[string]struct{}, len(jobNames))
 	for _, name := range jobNames {
 		want[name] = struct{}{}
+		want[docker.GCLStorageName(name)] = struct{}{}
 	}
 
 	var out []string
@@ -320,7 +342,7 @@ func selectGCLArtifactVolumes(preRun, current, jobNames []string) []string {
 			continue
 		}
 		if scoped {
-			seg, ok := GCLJobName(vol)
+			seg, ok := docker.GCLJobName(vol)
 			if !ok {
 				continue
 			}

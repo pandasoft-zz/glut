@@ -39,8 +39,13 @@ func runJobAsserts(asserts map[string]config.JobAssert, ctx AssertContext) []Ass
 		}
 
 		if jobAssert.ExitStatus != nil {
-			state := matchValue(jobAssert.ExitStatus, output.ExitStatus)
-			results = append(results, resultFromState(basePath+".exit-status", state))
+			path := basePath + ".exit-status"
+			if output.StatusKnown {
+				state := matchValue(jobAssert.ExitStatus, output.ExitStatus)
+				results = append(results, resultFromState(path, state))
+			} else {
+				results = append(results, failResult(path, jobAssert.ExitStatus, "job exit status unavailable"))
+			}
 		}
 		if jobAssert.Stdout != nil {
 			state := matchTextPatterns(jobAssert.Stdout, output.Stdout)
